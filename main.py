@@ -1,138 +1,139 @@
+#!/usr/bin/env python3
+"""Exact minimum vertex cover sizes for a batch of small graphs.
+
+Reads the single batch file in the input directory and writes one answer
+per graph to the output directory. For each graph the answer is
+
+    vertices - (size of a maximum independent set),
+
+and the independent set is found as a maximum clique of the complement
+graph with a Tomita-style branch and bound: candidates are greedily
+coloured, the colour numbers bound what any branch can still reach, and
+branches that cannot beat the incumbent are cut. Connected components are
+solved apart, isolated vertices never enter the search, and duplicate or
+reversed edge lines collapse into one adjacency bit.
+"""
+
 import os
+import stat
+from pathlib import Path
 
 
-def alpha_of(adj, mask, memo):
-    """Size of a maximum independent set of the subgraph induced by mask."""
-    orig = mask
-    get = memo.get
-    got = get(mask)
-    if got is not None:
-        return got
-    taken = 0
-    while True:
-        if not mask:
-            memo[orig] = taken
-            return taken
-        got = get(mask)
-        if got is not None:
-            memo[orig] = taken + got
-            return taken + got
-        # Scan degrees once: find a vertex of degree <= 1 (always safe to
-        # take into some maximum independent set) and the maximum degree.
-        m = mask
-        best_v = -1
-        best_bit = 0
-        best_d = -1
-        min_d = 99
-        leaf_bit = 0
-        leaf_nb = 0
-        while m:
-            lsb = m & -m
-            v = lsb.bit_length() - 1
-            m ^= lsb
-            nb = adj[v] & mask
-            d = nb.bit_count()
-            if d <= 1:
-                leaf_bit = lsb
-                leaf_nb = nb
+def colour_sort(adj, verts):
+    """Greedy colouring of the complement graph over `verts`.
+
+    Returns (order, colours): vertices sorted so colour numbers are
+    non-decreasing, each colour bounding the clique reachable through the
+    vertices up to that point.
+    """
+    order = []
+    colours = []
+    uncoloured = list(verts)
+    colour = 0
+    while uncoloured:
+        colour += 1
+        class_mask = 0
+        rest = []
+        for v in uncoloured:
+            if not (adj[v] & class_mask):
+                order.append(v)
+                colours.append(colour)
+                class_mask |= 1 << v
+            else:
+                rest.append(v)
+        uncoloured = rest
+    return order, colours
+
+
+def max_clique(adj, verts):
+    """Size of a maximum clique in the graph given by bitmask adjacency."""
+    best = 0
+    order, colours = colour_sort(adj, verts)
+    stack = [(order, colours, 0)]
+    while stack:
+        cand, bounds, depth = stack.pop()
+        while cand:
+            if depth + bounds[-1] <= best:
                 break
-            if d > best_d:
-                best_d = d
-                best_v = v
-                best_bit = lsb
-            if d < min_d:
-                min_d = d
-        if leaf_bit:
-            taken += 1
-            mask &= ~(leaf_bit | leaf_nb)
+            v = cand.pop()
+            bounds.pop()
+            neighbours = adj[v]
+            new_cand = [u for u in cand if (neighbours >> u) & 1]
+            if new_cand:
+                new_order, new_bounds = colour_sort(adj, new_cand)
+                if depth + 1 + new_bounds[-1] > best:
+                    stack.append((cand, bounds, depth))
+                    cand, bounds, depth = new_order, new_bounds, depth + 1
+                    continue
+            elif depth + 1 > best:
+                best = depth + 1
+    return best
+
+
+def cover_size(n, edges):
+    """Minimum vertex cover size of one graph."""
+    adj = [0] * n
+    for u, v in edges:
+        if u != v:
+            adj[u] |= 1 << v
+            adj[v] |= 1 << u
+    seen = [False] * n
+    total = 0
+    for start in range(n):
+        if seen[start] or adj[start] == 0:
+            seen[start] = True
             continue
-        size = mask.bit_count()
-        if min_d == size - 1:  # a clique
-            memo[orig] = taken + 1
-            return taken + 1
-        if best_d == 2:
-            # Minimum degree >= 2 and maximum degree 2: disjoint cycles.
-            total = taken
-            rest = mask
-            while rest:
-                # Flood one cycle.
-                comp = rest & -rest
-                frontier = comp
-                while frontier:
-                    nxt = 0
-                    f = frontier
-                    while f:
-                        lsb = f & -f
-                        nxt |= adj[lsb.bit_length() - 1]
-                        f ^= lsb
-                    frontier = nxt & rest & ~comp
-                    comp |= frontier
-                total += comp.bit_count() // 2
-                rest &= ~comp
-            memo[orig] = total
-            return total
-        break
-    with_v = 1 + alpha_of(adj, mask & ~(best_bit | adj[best_v]), memo)
-    without_v = alpha_of(adj, mask & ~best_bit, memo)
-    ans = taken + (with_v if with_v >= without_v else without_v)
-    memo[orig] = ans
-    memo[mask] = ans - taken
-    return ans
+        # One connected component, gathered by flood fill.
+        component = []
+        stack = [start]
+        seen[start] = True
+        while stack:
+            v = stack.pop()
+            component.append(v)
+            neighbours = adj[v]
+            while neighbours:
+                low = neighbours & -neighbours
+                u = low.bit_length() - 1
+                neighbours ^= low
+                if not seen[u]:
+                    seen[u] = True
+                    stack.append(u)
+        # Complement adjacency inside the component: an independent set of
+        # the graph is a clique of the complement.
+        comp_mask = 0
+        for v in component:
+            comp_mask |= 1 << v
+        complement = [0] * n
+        for v in component:
+            complement[v] = comp_mask & ~adj[v] & ~(1 << v)
+        total += len(component) - max_clique(complement, component)
+    return total
 
 
-def cover_size(n, adj):
-    active = 0
-    for v in range(n):
-        if adj[v]:
-            active |= 1 << v
-    if not active:
-        return 0
-    memo = {}
-    alpha = 0
-    rest = active
-    while rest:
-        # One connected component at a time.
-        comp = rest & -rest
-        frontier = comp
-        while frontier:
-            nxt = 0
-            f = frontier
-            while f:
-                lsb = f & -f
-                nxt |= adj[lsb.bit_length() - 1]
-                f ^= lsb
-            frontier = nxt & rest & ~comp
-            comp |= frontier
-        alpha += alpha_of(adj, comp, memo)
-        rest &= ~comp
-    return active.bit_count() - alpha
+def solve_batch(data):
+    numbers = iter(data.split())
+    t = int(next(numbers))
+    answers = []
+    for _ in range(t):
+        n = int(next(numbers))
+        m = int(next(numbers))
+        edges = [(int(next(numbers)), int(next(numbers))) for _ in range(m)]
+        answers.append(str(cover_size(n, edges)))
+    return "\n".join(answers) + "\n"
 
 
 def main():
-    in_dir = os.environ.get("MAKEFUN_INPUT_DIR") or "/input"
-    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR") or "/output"
-    name = os.listdir(in_dir)[0]
-    with open(os.path.join(in_dir, name), "rb") as fh:
-        nums = list(map(int, fh.read().split()))
-    out = []
-    pos = 1
-    for _ in range(nums[0]):
-        n = nums[pos]
-        m = nums[pos + 1]
-        pos += 2
-        adj = [0] * n
-        end = pos + 2 * m
-        while pos < end:
-            u = nums[pos]
-            v = nums[pos + 1]
-            pos += 2
-            adj[u] |= 1 << v
-            adj[v] |= 1 << u
-        out.append(str(cover_size(n, adj)))
-    stem = name[:-3] if name.endswith(".in") else name
-    with open(os.path.join(out_dir, stem + ".out"), "w") as fh:
-        fh.write("\n".join(out))
-        fh.write("\n")
+    input_dir = Path(os.environ.get("MAKEFUN_INPUT_DIR", "/input"))
+    output_dir = Path(os.environ.get("MAKEFUN_OUTPUT_DIR", "/output"))
+    batch = next(p for p in sorted(input_dir.iterdir()) if p.is_file())
+    result = solve_batch(batch.read_bytes())
+    output_dir.mkdir(parents=True, exist_ok=True)
+    for child in output_dir.iterdir():
+        if child.is_file() or child.is_symlink():
+            child.unlink()
+    out = output_dir / (batch.stem + ".out")
+    out.write_text(result, encoding="utf-8")
+    out.chmod(stat.S_IRUSR | stat.S_IWUSR | stat.S_IRGRP | stat.S_IROTH)
 
 
 if __name__ == "__main__":
